@@ -1,6 +1,6 @@
 {
   "name": "hush-tv",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Anime, movies and shows on a Samsung TV, resolved and proxied on the TV itself. A TizenBrew app module with a Node service.",
   "packageType": "app",
   "appName": "Hush TV",

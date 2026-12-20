@@ -1,8 +1,12 @@
 // hush tv proof of concept page. tizenbrew serves it from jsdelivr at http://127.0.0.1:8081/module/…;
 // everything that needs headers or crosses origins goes through the module's own service on 127.0.0.1:8797.
-// es2017 only: older tvs run older chromium
+// es2017 only: older tvs run older chromium.
+// the page never reloads itself: when the service doesn't answer it says so, checks again with backoff
+// and offers Retry. a reload would only start the same wait over
 (function () {
   'use strict';
+
+  var PAGE_VERSION = '0.1.2';
 
   var params = new URLSearchParams(location.search);
   var SVC = params.get('svc') || 'http://127.0.0.1:8797';
@@ -15,20 +19,27 @@
   var $ = function (id) { return document.getElementById(id); };
   var video = $('video');
   var state = { hls: null, show: null, streams: [], streamIndex: 0, focus: 0, cap: Number(params.get('cap')) || 0 };
-  window.__poc = { service: null, search: null, play: null, level: null, frame: null, codecs: {}, errors: [] };
+  window.__poc = { page: PAGE_VERSION, service: null, healthTries: 0, search: null, play: null, level: null, frame: null, codecs: {}, errors: [] };
 
   // ---- log
 
+  // lines reach the service's log (the mac reads it) only while the service answers; until then they wait
+  var connected = false;
+  var unsent = [];
+  function mirror(message) {
+    try { new Image().src = SVC + '/api/log/' + encodeURIComponent(message); } catch (e) {}
+  }
   function log(message) {
     var line = new Date().toTimeString().slice(0, 8) + ' ' + message;
     var el = $('log');
     el.textContent = (line + '\n' + el.textContent).split('\n').slice(0, 9).join('\n');
-    try { new Image().src = SVC + '/api/log/' + encodeURIComponent(message); } catch (e) {}
+    if (connected) mirror(message);
+    else if (unsent.length < 40) unsent.push(message);
     if (MAC) { try { new Image().src = 'http://' + MAC + '/api/log/' + encodeURIComponent('hushtv ' + message); } catch (e) {} }
   }
 
   function getJSON(path) {
-    return fetch(SVC + path).then(function (r) {
+    return fetch(SVC + path).catch(lostService).then(function (r) {
       return r.json().then(function (body) {
         if (!r.ok) throw new Error(body && body.error ? body.error : 'HTTP ' + r.status);
         return body;
@@ -36,14 +47,87 @@
     });
   }
 
-  // ---- the service starts when tizenbrew launches the module, from a file it fetches first, so it can lag the page
+  // ---- the service: tizenbrew starts it when the module is launched, from a file it fetches first, so it
+  // can lag the page. checks back off: 2 s, 4 s, 8 s, 16 s, then every 30 s, plus Retry
 
-  function waitForService(tries) {
-    return fetch(SVC + '/health').then(function (r) { return r.json(); }).catch(function () {
-      if (tries <= 0) throw new Error('service did not answer at ' + SVC);
-      $('service').textContent = 'service: starting…';
-      return new Promise(function (ok) { setTimeout(ok, 500); }).then(function () { return waitForService(tries - 1); });
+  var BACKOFF = [2, 4, 8, 16, 30];
+  var health = { failures: 0, timer: null, tick: null, inFlight: false, announced: false, onReady: null };
+
+  function setService(text, cls) {
+    $('service').textContent = text;
+    $('service').className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  function showRetry(show, help) {
+    $('retry').hidden = !show;
+    $('help').hidden = !help;
+    $('help').textContent = help || '';
+    collectFocus();
+    if (show && document.activeElement !== $('query')) setFocus(state.focusables.indexOf($('retry')));
+  }
+
+  function fetchHealth() {
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 4000);
+    return fetch(SVC + '/health', ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (h) { clearTimeout(timer); return h; }, function (err) { clearTimeout(timer); throw err; });
+  }
+
+  function checkService() {
+    if (health.inFlight) return;
+    clearTimeout(health.timer);
+    clearInterval(health.tick);
+    health.inFlight = true;
+    window.__poc.healthTries++;
+    setService('service: checking…', '');
+    fetchHealth().then(function (h) {
+      health.inFlight = false;
+      if (!h || h.app !== 'hush-tv') throw new Error('port 8797 answers, but not with Hush TV');
+      serviceUp(h);
+    }).catch(function (err) {
+      health.inFlight = false;
+      serviceDown(err);
     });
+  }
+
+  function serviceDown(err) {
+    connected = false;
+    var wait = BACKOFF[Math.min(health.failures, BACKOFF.length - 1)];
+    health.failures++;
+    var reason = /not with Hush TV/.test(err.message) ? err.message : 'not answering';
+    if (health.failures === 1 || health.failures % 5 === 0) log('service ' + reason + ' (check ' + health.failures + ')');
+    var left = wait;
+    var show = function () {
+      setService('service: ' + reason + ' · next check in ' + left + ' s', 'bad');
+    };
+    show();
+    showRetry(true, health.failures >= 3
+      ? 'The Hush TV service has not answered for a while. Press Retry, or restart the TV if it stays like this. Reopening the module does not restart the service.'
+      : 'The Hush TV service starts when the module opens and can take a few seconds.');
+    health.tick = setInterval(function () { left = Math.max(0, left - 1); show(); }, 1000);
+    health.timer = setTimeout(checkService, wait * 1000);
+  }
+
+  function serviceUp(h) {
+    connected = true;
+    health.failures = 0;
+    unsent.splice(0).forEach(mirror);
+    window.__poc.service = h;
+    showRetry(false, h.version !== PAGE_VERSION
+      ? 'This page is ' + PAGE_VERSION + ' but the running service is ' + h.version + '. The service only updates when the TV restarts.'
+      : '');
+    setService('service ' + h.version + ' · node ' + h.node + ' · storage ' + (h.storage.writable ? h.storage.dir : 'not writable'), h.version === PAGE_VERSION ? 'ok' : 'warn');
+    if (health.announced) { log('service answering again'); return; }
+    health.announced = true; // "service ready" goes to the log once per page
+    log('service ready ' + h.version + ' node=' + h.node + ' tizen=' + h.tizen + ' rss=' + h.memoryMB + 'MB storage=' + h.storage.dir + ' writable=' + h.storage.writable + (h.storage.freeMB ? ' free=' + h.storage.freeMB + 'MB' : ''));
+    if (health.onReady) health.onReady(h);
+  }
+
+  // a request that can't reach the service at all sends the page back to checking it
+  function lostService(err) {
+    if (err && err.name === 'TypeError' && connected) { connected = false; checkService(); }
+    throw err;
   }
 
   // ---- what this tv's media source extensions say they decode
@@ -216,7 +300,7 @@
   // ---- remote: arrows move through one flat list, enter picks, back leaves full screen
 
   function collectFocus() {
-    state.focusables = Array.prototype.slice.call(document.querySelectorAll('#query, #go, #results li, #episodes li'));
+    state.focusables = Array.prototype.slice.call(document.querySelectorAll('#retry:not([hidden]), #query, #go, #results li, #episodes li'));
     setFocus(Math.min(state.focus, state.focusables.length - 1));
   }
 
@@ -263,24 +347,16 @@
     }).catch(function (err) { log('auto failed: ' + err.message); });
   }
 
+  $('retry').addEventListener('click', function () { log('retry pressed'); checkService(); });
+
   // ---- boot
 
-  log('boot origin=' + location.origin + ' tizen=' + (typeof tizen !== 'undefined') + ' webapis=' + (typeof webapis !== 'undefined') + ' ua=' + navigator.userAgent);
+  log('boot ' + PAGE_VERSION + ' origin=' + location.origin + ' tizen=' + (typeof tizen !== 'undefined') + ' webapis=' + (typeof webapis !== 'undefined') + ' ua=' + navigator.userAgent);
   collectFocus();
   codecTable();
-  waitForService(60)
-    .then(function (h) {
-      window.__poc.service = h;
-      $('service').textContent = 'service ' + h.version + ' · node ' + h.node + ' · storage ' + (h.storage.writable ? h.storage.dir : 'not writable');
-      $('service').className = 'pill ok';
-      log('service ' + h.version + ' node=' + h.node + ' tizen=' + h.tizen + ' rss=' + h.memoryMB + 'MB storage=' + h.storage.dir + ' writable=' + h.storage.writable + (h.storage.freeMB ? ' free=' + h.storage.freeMB + 'MB' : ''));
-      if (AUTO) return runAuto(AUTO, AUTO_EP);
-      log('ready: red runs frieren 1 (1080p), yellow runs one piece 1 (2160p h.264)');
-    })
-    .catch(function (err) {
-      window.__poc.errors.push(err.message);
-      $('service').textContent = 'service: ' + err.message;
-      $('service').className = 'pill bad';
-      log('error ' + err.message);
-    });
+  health.onReady = function () {
+    if (AUTO) return runAuto(AUTO, AUTO_EP);
+    log('ready: red runs frieren 1 (1080p), yellow runs one piece 1 (2160p h.264)');
+  };
+  checkService();
 })();

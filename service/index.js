@@ -5,7 +5,7 @@
 // it gets tizenbrew's require (node built-ins only), a copy of the globals and the service-side tizen object.
 // it is never stopped: it lives as long as tizenbrew's service process, and it shares that process with
 // tizenbrew (and, on tizen 6.5 and later, with every other app's service), so nothing here may throw
-// out of a callback
+// out of a callback. guard.js holds the process-wide safety net and the kill switch
 
 const http = require('http');
 const crypto = require('crypto');
@@ -13,11 +13,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { URL } = require('url');
+const guard = require('./guard');
 const net = require('./net');
 const playlist = require('./playlist');
 const miruro = require('./miruro');
 
-const VERSION = '0.1.0';
+// the build puts package.json's version here
+const VERSION = typeof __HUSH_TV_VERSION__ !== 'undefined' ? __HUSH_TV_VERSION__ : 'dev';
 const PORT = Number(process.env.HUSH_TV_PORT) || 8797;
 const HOST = process.env.HUSH_TV_HOST || '127.0.0.1';
 // a read-only window for the mac while testing on the tv: /log and /health on every interface.
@@ -26,19 +28,11 @@ const LAN_PORT = process.env.HUSH_TV_LAN_PORT === undefined ? 8798 : Number(proc
 const LAN_HOST = process.env.HUSH_TV_LAN_HOST || '0.0.0.0';
 const DATA_DIR = process.env.HUSH_TV_DATA || (typeof tizen !== 'undefined' ? '/home/owner/share/hush-tv' : path.join(os.tmpdir(), 'hush-tv'));
 const KEY = crypto.randomBytes(32);
+const INSTANCE = crypto.randomBytes(4).toString('hex');
 const started = Date.now();
-
-// ---- log: a ring buffer the page and the mac can read, since the tv's console is out of sight
-
-const lines = [];
-function log(message) {
-  const line = new Date().toTimeString().slice(0, 8) + ' ' + message;
-  lines.push(line);
-  if (lines.length > 400) lines.shift();
-  try {
-    console.log('[hush-tv] ' + line);
-  } catch (e) {}
-}
+const log = guard.log;
+const shared = guard.shared();
+const lines = shared.lines;
 
 // ---- signed proxy links: the upstream url, referer and origin travel in the path, so the port isn't an open proxy
 
@@ -62,6 +56,7 @@ function link(url, kind, referer, origin) {
 // ---- responses
 
 function send(res, status, body, type, extra) {
+  if (res.destroyed) return;
   if (res.headersSent) return res.end();
   const headers = Object.assign(
     {
@@ -78,9 +73,16 @@ function send(res, status, body, type, extra) {
   res.end(data);
 }
 
+// a failed request, caught in its promise chain: logged, not counted toward the kill switch, since it
+// can't reach the process. only errors that escape a callback count (guard.safe, the process handlers)
 function fail(res, error, status) {
-  log('error ' + (error && error.message ? error.message : String(error)));
-  send(res, status || 502, { error: error && error.message ? error.message : String(error) });
+  try {
+    const message = error && error.message ? error.message : String(error);
+    log('error ' + message);
+    send(res, status || 502, { error: message });
+  } catch (e) {
+    guard.noteError('fail', e);
+  }
 }
 
 // ---- storage probe: where lists and progress will live (milestone 3)
@@ -103,15 +105,27 @@ function storage() {
   return out;
 }
 
+function memoryMB() {
+  try {
+    return Math.round(process.memoryUsage().rss / 1048576);
+  } catch (e) {
+    return null;
+  }
+}
+
+// app: 'hush-tv' is the signature a second copy and the page look for
 function health() {
   return {
     ok: true,
     app: 'hush-tv',
     version: VERSION,
+    instance: INSTANCE,
+    state: shared.state,
     node: process.version,
     tizen: typeof tizen !== 'undefined',
     uptime: Math.round((Date.now() - started) / 1000),
-    memoryMB: Math.round(process.memoryUsage().rss / 1048576),
+    memoryMB: memoryMB(),
+    recentErrors: shared.errors.length,
     storage: storage(),
   };
 }
@@ -183,14 +197,18 @@ function proxy(req, res, signature, name) {
   if (req.headers.range) headers.Range = capped(req.headers.range);
   let upstreamRes = null;
   let closed = false;
-  res.on('close', () => {
-    closed = true;
-    if (upstreamRes) upstreamRes.destroy();
-  });
+  res.on(
+    'close',
+    guard.safe('proxy close', () => {
+      closed = true;
+      if (upstreamRes) upstreamRes.destroy();
+    })
+  );
   net
     .open(upstream, { headers, timeout: 20000 })
     .then((up) => {
       upstreamRes = up;
+      up.on('error', () => res.destroy());
       if (closed) return up.destroy();
       const out = {
         'Content-Type': playlist.CONTENT_TYPES[kind],
@@ -218,26 +236,45 @@ function proxy(req, res, signature, name) {
         res.writeHead(200, out);
         res.write(offset ? head.slice(offset) : head);
       };
-      up.on('data', (chunk) => {
-        if (decided) return res.write(chunk);
-        held.push(chunk);
-        size += chunk.length;
-        if (size >= 70000) decide();
-      });
-      up.on('end', () => {
-        if (!decided) decide();
-        res.end();
-      });
-      up.on('error', () => res.destroy());
+      up.on(
+        'data',
+        guard.safe('proxy data', (chunk) => {
+          if (res.destroyed) return up.destroy();
+          if (decided) return res.write(chunk);
+          held.push(chunk);
+          size += chunk.length;
+          if (size >= 70000) decide();
+        })
+      );
+      up.on(
+        'end',
+        guard.safe('proxy end', () => {
+          if (res.destroyed) return;
+          if (!decided) decide();
+          res.end();
+        })
+      );
     })
     .catch((e) => fail(res, e));
 }
 
 // ---- router
 
+// a url the page could not have sent is a 400, not an error of this service
+function parse(raw) {
+  try {
+    const url = new URL(raw, 'http://local');
+    return { url, parts: url.pathname.split('/').filter((p) => p).map((p) => decodeURIComponent(p)) };
+  } catch (e) {
+    return null;
+  }
+}
+
 function route(req, res) {
-  const url = new URL(req.url, 'http://local');
-  const parts = url.pathname.split('/').filter((p) => p).map((p) => decodeURIComponent(p));
+  const parsed = parse(req.url);
+  if (!parsed) return send(res, 400, { error: 'bad url' });
+  const url = parsed.url;
+  const parts = parsed.parts;
 
   if (req.method === 'OPTIONS') {
     return send(res, 204, '', 'text/plain', {
@@ -283,45 +320,167 @@ function route(req, res) {
   send(res, 404, { error: 'not found' });
 }
 
-// ---- start; a second start (tizenbrew restarts a crashed service in a new context) finds the port taken
+// ---- start: once per process. a second copy (tizenbrew starts the service again in a fresh context
+// after a load error, or a second tizenbrew instance shares the process) finds the first and stays idle
 
-function start() {
-  const server = http.createServer((req, res) => {
+const sockets = new Set();
+let server = null;
+let lan = null;
+
+function track(srv) {
+  srv.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+  });
+}
+
+// the kill switch's stop: both ports closed, open connections cut, upstream sockets freed
+function stop() {
+  [server, lan].forEach((srv) => {
     try {
-      route(req, res);
+      if (srv) srv.close();
+    } catch (e) {}
+  });
+  sockets.forEach((socket) => {
+    try {
+      socket.destroy();
+    } catch (e) {}
+  });
+  try {
+    net.close();
+  } catch (e) {}
+}
+
+function handler(where, routeFn) {
+  return (req, res) => {
+    req.on('error', () => {});
+    res.on('error', () => {});
+    if (shared.state === 'tripped') return res.destroy();
+    try {
+      routeFn(req, res);
     } catch (e) {
+      guard.noteError(where, e);
       try {
-        fail(res, e, 500);
+        send(res, 500, { error: 'internal error' });
       } catch (e2) {}
     }
+  };
+}
+
+function lanRoute(req, res) {
+  if (req.url === '/log') return send(res, 200, lines.join('\n') + '\n', 'text/plain; charset=utf-8');
+  if (req.url === '/health') return send(res, 200, health());
+  send(res, 404, { error: 'only /log and /health here' });
+}
+
+// who holds the port: 'free', 'ours' (a hush-tv /health answers) or 'other'
+function probe(callback) {
+  let done = false;
+  const finish = guard.safe('probe', (result, detail) => {
+    if (done) return;
+    done = true;
+    callback(result, detail);
   });
-  server.on('error', (e) => {
-    log(e.code === 'EADDRINUSE' ? 'port ' + PORT + ' already in use: an older copy of the service is running' : 'server error ' + e.message);
-  });
+  try {
+    const req = http.get({ host: HOST, port: PORT, path: '/health', agent: false, timeout: 2000 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        if (body.length < 65536) body += chunk;
+      });
+      res.on('end', () => {
+        let h = null;
+        try {
+          h = JSON.parse(body);
+        } catch (e) {}
+        if (h && h.app === 'hush-tv') finish('ours', h);
+        else finish('other', 'HTTP ' + res.statusCode);
+      });
+      res.on('error', () => finish('other', 'broken answer'));
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      finish('other', 'no answer in 2 s');
+    });
+    req.on('error', (e) => finish(e.code === 'ECONNREFUSED' ? 'free' : 'other', e.code || e.message));
+  } catch (e) {
+    finish('other', e.message);
+  }
+}
+
+function idle(reason) {
+  if (shared.state === 'starting') shared.state = shared.owner ? 'running' : 'idle';
+  log(reason);
+}
+
+function listen() {
+  server = http.createServer(handler('a request', route));
+  track(server);
   server.on('clientError', (e, socket) => {
     try {
       socket.destroy();
     } catch (e2) {}
   });
-  server.listen(PORT, HOST, () => log('hush-tv ' + VERSION + ' on ' + HOST + ':' + PORT + ', node ' + process.version + ', tizen ' + (typeof tizen !== 'undefined')));
-  if (LAN_PORT) {
-    const lan = http.createServer((req, res) => {
-      try {
-        if (req.url === '/log') return send(res, 200, lines.join('\n') + '\n', 'text/plain; charset=utf-8');
-        if (req.url === '/health') return send(res, 200, health());
-        send(res, 404, { error: 'only /log and /health here' });
-      } catch (e) {}
+  let listening = false;
+  server.on('error', (e) => {
+    if (listening) return guard.noteError('the server', e);
+    server = null;
+    idle(e.code === 'EADDRINUSE' ? 'port ' + PORT + ' was taken while starting; this copy stays idle' : 'could not open port ' + PORT + ' (' + (e.code || e.message) + '); idle');
+  });
+  try {
+    server.listen(PORT, HOST, () => {
+      listening = true;
+      shared.state = 'running';
+      shared.owner = { version: VERSION, instance: INSTANCE, since: started, stop };
+      log('hush-tv ' + VERSION + ' started on ' + HOST + ':' + PORT + ', node ' + process.version + ', tizen ' + (typeof tizen !== 'undefined') + ', instance ' + INSTANCE);
+      listenLan();
     });
-    lan.on('error', (e) => log('lan log port ' + LAN_PORT + ': ' + e.message));
-    lan.listen(LAN_PORT, LAN_HOST, () => log('read-only log on ' + LAN_HOST + ':' + LAN_PORT));
+  } catch (e) {
+    server = null;
+    idle('could not open port ' + PORT + ' (' + e.message + '); idle');
   }
-  return server;
+}
+
+function listenLan() {
+  if (!LAN_PORT) return;
+  lan = http.createServer(handler('the log port', lanRoute));
+  track(lan);
+  lan.on('clientError', (e, socket) => {
+    try {
+      socket.destroy();
+    } catch (e2) {}
+  });
+  lan.on('error', (e) => {
+    log('lan log port ' + LAN_PORT + ': ' + (e.code || e.message));
+    lan = null;
+  });
+  try {
+    lan.listen(LAN_PORT, LAN_HOST, () => log('read-only log on ' + LAN_HOST + ':' + LAN_PORT));
+  } catch (e) {
+    lan = null;
+    log('lan log port ' + LAN_PORT + ': ' + e.message);
+  }
+}
+
+function start() {
+  guard.installGuards();
+  shared.copies += 1;
+  const copy = shared.copies;
+  if (shared.state === 'tripped') return log('copy ' + copy + ' (' + VERSION + '): the kill switch tripped earlier (' + shared.reason + '); idle until the tv restarts');
+  if (shared.state === 'running' && shared.owner) return log('copy ' + copy + ' (' + VERSION + '): ' + shared.owner.version + ' already runs in this process (instance ' + shared.owner.instance + '); this copy stays idle');
+  if (shared.state === 'starting') return log('copy ' + copy + ' (' + VERSION + '): another copy is starting; this copy stays idle');
+  shared.state = 'starting';
+  probe((result, detail) => {
+    if (result === 'free') return listen();
+    if (result === 'ours') return idle('copy ' + copy + ' (' + VERSION + '): hush-tv ' + detail.version + ' already answers on port ' + PORT + '; this copy stays idle');
+    idle('copy ' + copy + ' (' + VERSION + '): port ' + PORT + ' is busy with something else (' + detail + '); idle');
+  });
 }
 
 try {
-  module.exports = { server: start(), log };
+  start();
+  module.exports = { log, health, stop };
 } catch (e) {
-  try {
-    console.log('[hush-tv] failed to start: ' + e.message);
-  } catch (e2) {}
+  guard.noteError('start', e);
 }

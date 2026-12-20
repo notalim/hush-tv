@@ -2,6 +2,7 @@
 // episode, the rewritten playlist and one segment through the proxy. TV_NODE picks the node
 // (tizen 6.0: 12, tizen 6.5: 12.16, tizen 7: 14, tizen 8 and 9: 18.18.2)
 import { spawn } from 'node:child_process';
+import { connect } from 'node:net';
 
 const NODE = process.env.TV_NODE || 'node';
 const QUERY = process.env.QUERY || 'frieren';
@@ -45,6 +46,25 @@ try {
   check('segment through proxy', segment.status === 200 && segment.body.length > 1000 && (segment.body[0] === 0x47 || segment.body.slice(4, 8).toString() === 'ftyp' || segment.body.slice(4, 8).toString() === 'moof' || segment.body.slice(4, 8).toString() === 'styp'), `${segment.type}, ${segment.body.length} bytes, first byte 0x${segment.body[0].toString(16)}`);
   const forged = await get(seg.replace(/\/p\/[0-9a-f]{24}\//, '/p/000000000000000000000000/'));
   check('forged link refused', forged.status === 403);
+  // what a player and a flaky network do: segments dropped after the first bytes, broken paths, garbage
+  for (let i = 0; i < 5; i++) {
+    const ctrl = new AbortController();
+    try {
+      const r = await fetch(SVC + seg, { signal: ctrl.signal });
+      const reader = r.body.getReader();
+      await reader.read();
+      ctrl.abort();
+    } catch {}
+  }
+  const broken = await get('/api/anime/%E0%A4%A/x');
+  await new Promise((resolve) => {
+    const socket = connect(8797, '127.0.0.1', () => socket.end('GARBAGE \\ HTTP/9\r\n\r\n'));
+    socket.on('error', resolve);
+    socket.on('close', resolve);
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  const after = JSON.parse((await get('/health')).body);
+  check('aborted segments, a broken path and garbage: still serving', after.ok && child.exitCode === null, `broken path HTTP ${broken.status}, uptime ${after.uptime} s`);
 } catch (e) {
   check('run', false, e.stack);
 } finally {

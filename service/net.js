@@ -29,28 +29,43 @@ function open(url, options) {
     }
     const lib = target.protocol === 'https:' ? https : http;
     const headers = Object.assign({ 'User-Agent': AGENT, Accept: '*/*' }, options.headers || {});
-    const req = lib.request(
-      {
-        protocol: target.protocol,
-        hostname: target.hostname,
-        port: target.port || undefined,
-        path: target.pathname + target.search,
-        method: options.method || 'GET',
-        headers,
-        agent: target.protocol === 'https:' ? keepAlive.https : keepAlive.http,
-      },
-      (res) => {
-        const location = res.headers.location;
-        if (res.statusCode >= 300 && res.statusCode < 400 && location && redirects > 0) {
-          res.resume();
-          const next = new URL(location, target).toString();
-          resolve(open(next, Object.assign({}, options, { redirects: redirects - 1 })));
-          return;
+    let req;
+    // everything a host sends back (a bad Location, odd header values) ends as a rejection, never a throw
+    // inside a socket callback, where it would reach the shared process
+    try {
+      req = lib.request(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port || undefined,
+          path: target.pathname + target.search,
+          method: options.method || 'GET',
+          headers,
+          agent: target.protocol === 'https:' ? keepAlive.https : keepAlive.http,
+        },
+        (res) => {
+          res.on('error', () => {});
+          const location = res.headers.location;
+          if (res.statusCode >= 300 && res.statusCode < 400 && location && redirects > 0) {
+            res.resume();
+            let next;
+            try {
+              next = new URL(location, target).toString();
+            } catch (e) {
+              reject(new Error('bad redirect from ' + target.hostname));
+              return;
+            }
+            resolve(open(next, Object.assign({}, options, { redirects: redirects - 1 })));
+            return;
+          }
+          res.finalUrl = target.toString();
+          resolve(res);
         }
-        res.finalUrl = target.toString();
-        resolve(res);
-      }
-    );
+      );
+    } catch (e) {
+      reject(new Error('request to ' + target.hostname + ' refused: ' + e.message));
+      return;
+    }
     req.setTimeout(options.timeout || 15000, () => req.destroy(new Error('timeout ' + target.hostname)));
     req.on('error', reject);
     req.end();
@@ -96,4 +111,10 @@ function fetchText(url, options) {
   return fetchBuffer(url, options).then((r) => Object.assign(r, { text: r.body.toString('utf8') }));
 }
 
-module.exports = { AGENT, open, readAll, fetchBuffer, fetchText };
+// frees the kept-alive upstream sockets, for the kill switch
+function close() {
+  keepAlive.http.destroy();
+  keepAlive.https.destroy();
+}
+
+module.exports = { AGENT, open, readAll, fetchBuffer, fetchText, close };
