@@ -1,0 +1,43 @@
+{
+  "name": "hush-tv",
+  "version": "0.1.0",
+  "description": "Anime, movies and shows on a Samsung TV, resolved and proxied on the TV itself. A TizenBrew app module with a Node service.",
+  "packageType": "app",
+  "appName": "Hush TV",
+  "appPath": "app/index.html",
+  "serviceFile": "dist/service.js",
+  "keys": [
+    "MediaPlayPause",
+    "MediaPlay",
+    "MediaPause",
+    "MediaStop",
+    "MediaFastForward",
+    "MediaRewind",
+    "MediaTrackNext",
+    "MediaTrackPrevious",
+    "ColorF0Red",
+    "ColorF1Green",
+    "ColorF2Yellow",
+    "ColorF3Blue"
+  ],
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/notalim/hush-tv"
+  },
+  "files": [
+    "app/",
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node test/sandbox-smoke.mjs",
+    "poc": "node scripts/build.mjs && node test/poc.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1"
+  }
+}

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1920">
+  <title>Hush TV</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="screen">
+    <header>
+      <h1>Hush TV <span class="tag">proof of concept</span></h1>
+      <div id="service" class="pill">service: waiting</div>
+    </header>
+
+    <section id="left">
+      <form id="search-form">
+        <input id="query" type="text" value="frieren" autocomplete="off" spellcheck="false">
+        <button id="go" type="submit">Search</button>
+      </form>
+      <ol id="results"></ol>
+      <ol id="episodes"></ol>
+    </section>
+
+    <section id="right">
+      <div id="stage">
+        <video id="video" playsinline></video>
+        <div id="overlay"></div>
+      </div>
+      <dl id="facts">
+        <dt>Stream</dt><dd id="f-stream">-</dd>
+        <dt>Playing level</dt><dd id="f-level">-</dd>
+        <dt>Decoded frame</dt><dd id="f-frame">-</dd>
+        <dt>Levels</dt><dd id="f-levels">-</dd>
+      </dl>
+      <table id="codecs"><thead><tr><th>MSE codec</th><th>1080p</th><th>2160p</th></tr></thead><tbody></tbody></table>
+    </section>
+
+    <pre id="log"></pre>
+  </main>
+  <script src="hls.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
